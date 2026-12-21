@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.2.0
+// @version      1.3.0
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -135,30 +135,59 @@ document.documentElement.append(host);
  }
  for(const name of ['focusin','keydown','keyup','keypress','beforeinput','paste','cut','drop','compositionstart','pointerdown','pointerup','mousedown','mouseup','click','submit'])
   window.addEventListener(name,block,true);
+ let frame=0;
+ function schedulePaint(){
+  if(!frame && (banner||end>Date.now()))frame=requestAnimationFrame(()=>{frame=0;paint()});
+ }
+ window.addEventListener('scroll',schedulePaint,{capture:true,passive:true});
+ window.addEventListener('resize',schedulePaint);
+ window.visualViewport?.addEventListener('resize',schedulePaint);
+ window.visualViewport?.addEventListener('scroll',schedulePaint);
+ const watch=new MutationObserver(records=>{
+  if(records.some(r=>r.target!==banner))schedulePaint();
+ });
  function paint(){
   if(!document.documentElement)return;
-  const active=end>Date.now();
-  if(!active&&!banner)return;
-  if(!active){
+  const n=Math.ceil((end-Date.now())/1000);
+  if(n<=0){
+   if(!banner)return;
+   watch.disconnect();
    banner.remove();style.remove();banner=null;
-   document.querySelectorAll('[data-crack-pause]').forEach(e=>e.removeAttribute('data-crack-pause'));return;
+   document.querySelectorAll('[data-crack-pause]').forEach(e=>e.removeAttribute('data-crack-pause'));
+   return;
   }
   if(!banner){
    banner=document.createElement('div');
-   banner.style.cssText='position:fixed;top:10px;left:50%;transform:translateX(-50%);background:#30265a;color:white;font:600 13px/20px system-ui;padding:8px 16px;border-radius:24px;z-index:2147483647;pointer-events:none;white-space:nowrap;box-shadow:0 3px 12px #0003';
+   banner.setAttribute('role','timer');
+   banner.setAttribute('aria-label','입력 잠금 남은 시간');
+   banner.style.cssText='all:initial;position:fixed;display:none;box-sizing:border-box;align-items:center;justify-content:center;overflow:hidden;background:#eeeaff;color:#40308b;box-shadow:inset 0 0 0 1px #c8bff6;font:650 14px/1 system-ui;font-variant-numeric:tabular-nums;z-index:2147483645;pointer-events:none;white-space:nowrap;user-select:none';
    style=document.createElement('style');
-   style.textContent='[data-crack-pause]{opacity:.55!important;cursor:not-allowed!important;caret-color:transparent!important;outline:2px solid #9685ed!important}';
+   style.textContent='[data-crack-pause]{cursor:not-allowed!important;caret-color:transparent!important}';
+   watch.observe(document.documentElement,{childList:true,subtree:true});
   }
   if(!banner.isConnected)document.documentElement.append(style,banner);
-  const n=Math.ceil((end-Date.now())/1000);
-  banner.textContent='Ⅱ　크랙 입력 잠금　'+[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
+  let box=null,best=-Infinity;
   for(const e of document.querySelectorAll(fields+', [data-crack-pause]')){
    const lock=visible(e)&&composer(e);
    e.toggleAttribute('data-crack-pause',lock);
-   if(lock&&document.activeElement===e)e.blur();
+   if(!lock)continue;
+   if(document.activeElement===e)e.blur();
+   const r=e.getBoundingClientRect();
+   if(r.width<68||r.height<14||r.bottom<=0||r.top>=innerHeight)continue;
+   const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+   if(!hit||!e.contains(hit))continue;
+   const label=['placeholder','aria-label','data-placeholder'].map(k=>e.getAttribute(k)||'').join(' ');
+   const score=r.bottom+(/메시지|메세지|채팅|message|보내기/i.test(label)?innerHeight:0);
+   if(score>best){box=r;best=score}
   }
+  if(!box){banner.style.display='none';return}
+  const time=[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
+  const text=(box.width>=182?'Ⅱ　입력 잠금　':'')+time;
+  if(banner.textContent!==text)banner.textContent=text;
+  Object.assign(banner.style,{display:'flex',top:box.top+'px',left:box.left+'px',
+   width:box.width+'px',height:box.height+'px',borderRadius:Math.min(10,box.height/4)+'px',
+   fontSize:Math.min(14,box.height*.78,box.width/6)+'px'});
  }
-
 function set(s){end=s.end;paint()}
 const $=id=>root.getElementById(id);
 let state,busy=false,month;
