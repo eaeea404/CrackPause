@@ -1,0 +1,225 @@
+// ==UserScript==
+// @name         크랙 쉼표
+// @namespace    crackpause.personal
+// @version      1.1.0
+// @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
+// @match        https://crack.wrtn.ai/*
+// @run-at       document-end
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @inject-into  content
+// @noframes
+// ==/UserScript==
+(()=>{
+'use strict';
+if(window.top!==window.self || document.querySelector('crack-pause-control'))return;
+const db={
+ get:async()=>({state:await GM.getValue('timerState',null) || undefined}),
+ set:async({state})=>GM.setValue('timerState',state)
+};
+const monthKey=()=>new Date(Date.now()+32400000).toISOString().slice(0,7);
+async function derive(pass,salt){
+ const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveBits']);
+ return [...new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:new Uint8Array(salt),iterations:600000,hash:'SHA-256'},key,256))];
+}
+async function run(m,sender){
+ const {state:s={end:0,used:{}}}=await db.get('state');
+ const view=()=>({end:s.end,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
+ if(m.type==='read')return view();
+
+ const active=()=>s.end>Date.now();
+ if(m.type==='start'){
+  if(active())return {error:'이미 잠금 중이야.'};
+  if(!Number.isInteger(m.minutes)||m.minutes<1||m.minutes>1440)return {error:'1분부터 24시간까지 설정할 수 있어.'};
+  if(!s.hash){
+   if(!m.pass||m.pass.trim().length<4)return {error:'암호는 4자 이상 입력해 줘.'};
+   s.salt=[...crypto.getRandomValues(new Uint8Array(16))];
+   s.hash=await derive(m.pass,s.salt);
+  }
+  s.end=Date.now()+60000*m.minutes;
+ }else if(m.type==='stop'){
+  if(!active()||s.end!==m.end)return view();
+  if(!view().left)return {error:'이번 달 해제 기회를 모두 썼어.'};
+  const check=await derive(m.pass,s.salt);
+  if(!active())return view();
+  if(check.some((x,i)=>x!==s.hash[i]))return {error:'암호가 맞지 않아. 횟수는 그대로야.'};
+  const k=monthKey();
+  if(!view().left)return view();
+  s.used[k]=(s.used[k]||0)+1;
+  s.end=0;
+ }else if(m.type==='reset'&&!active()){
+  delete s.hash;delete s.salt;
+ }else return view();
+ await db.set({state:s});
+ return view();
+}
+function dispatch(m){
+ return navigator.locks ? navigator.locks.request('crackpause.timer',()=>run(m)) : run(m);
+}
+const host=document.createElement('crack-pause-control');
+host.style.cssText='all:initial;position:fixed;right:10px;top:calc(72px + env(safe-area-inset-top,0px));z-index:2147483647';
+const root=host.attachShadow({mode:'closed'});
+root.innerHTML=`<style>
+*{box-sizing:border-box}#panel{margin:0;width:344px;padding:20px;background:#f7f7fd;color:#252039;font:14px/1.5 system-ui,"Malgun Gothic",sans-serif}
+header,.row{display:flex;align-items:center;gap:8px}header{font-size:16px;font-weight:750;margin-bottom:20px}header span{margin-left:auto;font-size:12px;color:#5945bc;background:#eae6ff;padding:5px 10px;border-radius:20px}
+h2{font-size:20px;margin:0 0 12px;letter-spacing:-.7px}input,button{border:1px solid #dedce9;border-radius:11px;background:white;font:inherit;color:inherit;padding:10px;width:100%;min-width:0}input:focus{outline:2px solid #7259df}
+button{cursor:pointer;font-weight:650;padding:9px 4px}button:hover{filter:brightness(.96)}button:disabled{opacity:.5;cursor:default}
+.row{margin:10px 0 15px}.row input{font-size:22px;font-weight:700;text-align:center;flex:1}.row label{white-space:nowrap;margin-right:6px}
+p,small{color:#706b83;font-size:12px}p{margin:7px 0}input[type=password]{margin-top:7px}
+.primary{background:#5641ce;color:white;border:0;padding:13px;margin-top:14px;font-size:15px}
+#clock{color:#d7ffb0;font:700 40px/1.4 monospace;letter-spacing:1px}
+article{background:#2f2654;color:white;text-align:center;border-radius:16px;padding:17px;margin-bottom:15px}
+#reset{border:none;background:none;color:#625b79;font-size:12px}
+footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:center}
+#error{color:#b12c50;font-weight:600}#error:empty{display:none}
+[hidden]{display:none!important}#panel{border-radius:20px;width:min(350px,94vw);max-height:85vh;max-height:85dvh;overflow:auto;box-shadow:0 10px 50px #0004;overscroll-behavior:contain}input{font-size:16px}#veil{position:fixed;inset:0;background:#16112e66;display:grid;place-items:center}#open{width:auto;background:#5141c2;color:white;padding:10px 14px;border:none;border-radius:24px;box-shadow:0 3px 10px #17133b33;font:600 14px system-ui}#close{width:38px;padding:6px} </style><button id="open">Ⅱ 쉼표</button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
+<header>Ⅱ　크랙 쉼표<span id="count"></span><button id="close" aria-label="닫기">✕</button></header>
+<form id="start" hidden>
+<h2>얼마나 쉴까?</h2>
+<div class="row"><input id="h" type="number" min="0" max="24" value="0"><label for="h">시간</label><input id="m" type="number" min="0" max="59" value="30"><label for="m">분</label></div>
+<div class="row"><button type="button" data-min="15">15분</button><button type="button" data-min="30">30분</button><button type="button" data-min="60">1시간</button><button type="button" data-min="120">2시간</button></div>
+<div id="setup"><b>처음 한 번만 해제 암호 설정</b>
+<input type="password" id="pass" placeholder="전용 암호 4자 이상" autocomplete="new-password" maxlength="128" aria-label="새 암호">
+<input type="password" id="again" placeholder="암호 다시 입력" autocomplete="new-password" maxlength="128" aria-label="암호 확인"></div>
+<p>1분~24시간 동안 모든 크랙 탭에서 채팅 입력을 잠가. 기존 대화는 계속 읽을 수 있어.</p>
+<button class="primary">지금 입력 잠그기</button>
+<button id="reset" type="button" hidden>해제 암호 다시 설정</button>
+</form>
+<section hidden id="locked">
+<article>입력 잠금 중<div id="clock"></div><div id="until"></div></article>
+<form id="stop">
+<label for="key"><b>일찍 해제하기</b></label>
+<input id="key" type="password" autocomplete="off" placeholder="해제 암호 입력" required maxlength="128">
+<button class="primary">잠금 해제 · 1회 사용</button>
+</form>
+<p id="limit" hidden>이번 달 해제 기회를 모두 썼어. 시간이 끝나면 자동으로 풀려.</p>
+</section>
+<p id="error" role="alert"></p>
+<footer><small>매월 1일 0시 기준 3회 충전 · 한국 시간<br>자동 종료와 암호 오류는 횟수 차감 없음</small></footer>
+</div></div>`;
+document.documentElement.append(host);
+
+ let end=0,banner,style;
+ const fields='textarea,input:is([type=text],:not([type]),[type=search]),[contenteditable]:not([contenteditable=false]),[role=textbox]';
+ const buttons='button,[role=button],input[type=submit]';
+ const visible=e=>e.getClientRects().length>0;
+ function composer(e){
+  if(!e||!e.matches(fields)||e.matches('input[type=search],[role=searchbox]'))return false;
+  const label=['placeholder','aria-label','data-placeholder'].map(k=>e.getAttribute(k)||'').join(' ');
+  if(/검색|search|제목|닉네임|캐릭터 이름/i.test(label))return false;
+  if(/메시지|메세지|채팅|대화|답장|message|chat|보내기/i.test(label))return true;
+  if(e.closest('[role=dialog],dialog'))return false;
+  return /\/(c|chats?|chatting|rooms?|conversation|play)(\/|$)/i.test(location.pathname)||e.getBoundingClientRect().bottom>innerHeight*.6;
+ }
+ function send(b){
+  if(!b)return false;
+  if(/보내기|전송|^send$|send.message/i.test([b.title,b.ariaLabel,b.innerText?.trim(),b.dataset.testid].join(' ').trim()))return true;
+  let p=b.parentElement;
+  for(let i=0;p&&i<6&&p!==document.body;i++,p=p.parentElement){
+   const f=[...p.querySelectorAll(fields)].find(e=>visible(e)&&composer(e));
+   if(!f)continue;
+   if(b.type==='submit'&&b.form&&b.form.contains(f))return true;
+   const a=f.getBoundingClientRect(),r=b.getBoundingClientRect();
+   return r.top<=a.bottom+75&&r.bottom>=a.top-15&&r.left>=a.left-60&&r.left<=a.right+120;
+  }
+  return false;
+ }
+ function block(ev){
+  if(ev.composedPath().includes(host)||end<=Date.now()||!(ev.target instanceof Element))return;
+  const t=ev.target;
+  if(composer(t.closest(fields))||send(t.closest(buttons))||
+    (ev.type==='submit'&&[...t.querySelectorAll(fields)].some(composer))){
+   ev.preventDefault();ev.stopImmediatePropagation();
+   if(ev.type==='focusin')t.blur();
+  }
+ }
+ for(const name of ['focusin','keydown','keyup','keypress','beforeinput','paste','cut','drop','compositionstart','pointerdown','pointerup','mousedown','mouseup','click','submit'])
+  window.addEventListener(name,block,true);
+ function paint(){
+  if(!document.documentElement)return;
+  const active=end>Date.now();
+  if(!active&&!banner)return;
+  if(!active){
+   banner.remove();style.remove();banner=null;
+   document.querySelectorAll('[data-crack-pause]').forEach(e=>e.removeAttribute('data-crack-pause'));return;
+  }
+  if(!banner){
+   banner=document.createElement('div');
+   banner.style.cssText='position:fixed;top:10px;left:50%;transform:translateX(-50%);background:#30265a;color:white;font:600 13px/20px system-ui;padding:8px 16px;border-radius:24px;z-index:2147483647;pointer-events:none;white-space:nowrap;box-shadow:0 3px 12px #0003';
+   style=document.createElement('style');
+   style.textContent='[data-crack-pause]{opacity:.55!important;cursor:not-allowed!important;caret-color:transparent!important;outline:2px solid #9685ed!important}';
+  }
+  if(!banner.isConnected)document.documentElement.append(style,banner);
+  const n=Math.ceil((end-Date.now())/1000);
+  banner.textContent='Ⅱ　크랙 입력 잠금　'+[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
+  for(const e of document.querySelectorAll(fields+', [data-crack-pause]')){
+   const lock=visible(e)&&composer(e);
+   e.toggleAttribute('data-crack-pause',lock);
+   if(lock&&document.activeElement===e)e.blur();
+  }
+ }
+
+function set(s){end=s.end;paint()}
+const $=id=>root.getElementById(id);
+let state,busy=false,month;
+const current=()=>new Date(Date.now()+32400000).toISOString().slice(0,7);
+function tick(){
+ if(!state||busy)return;
+ const n=Math.ceil((state.end-Date.now())/1000);
+ if(month!==current()||(! $('locked').hidden&&n<=0)){request('read');return}
+ $('clock').textContent=[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(v=>String(v).padStart(2,'0')).join(':');
+}
+async function request(type,extra={}){
+ if(busy)return;
+ busy=true;
+ root.querySelectorAll('button').forEach(b=>b.disabled=true);
+ $('error').textContent='';
+ try{
+  const s=await dispatch({type,...extra});
+  if(s.error){$('error').textContent=s.error;return}
+  state=s;set(s);month=current();
+  const on=s.end>Date.now();
+  $('count').textContent='이번 달 해제 '+s.left+'/3회 남음';
+  $('start').hidden=on;$('locked').hidden=!on;
+  $('setup').hidden=s.ready;$('reset').hidden=!s.ready;
+  $('stop').hidden=!s.left;$('limit').hidden=!!s.left;
+  $('until').textContent=new Date(s.end).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' 종료';
+  for(const id of ['key','pass','again'])$(id).value='';
+ }catch{$('error').textContent='확장 프로그램을 다시 열어 줘.'}
+ finally{busy=false;root.querySelectorAll('button').forEach(b=>b.disabled=false)}
+ tick();
+}
+root.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
+ $('h').value=Math.floor(b.dataset.min/60);$('m').value=b.dataset.min%60;
+});
+$('start').onsubmit=e=>{
+ e.preventDefault();
+ if(!state.ready&&$('pass').value!==$('again').value){$('error').textContent='두 암호가 서로 달라.';return}
+ request('start',{minutes:60*Number($('h').value)+Number($('m').value),pass:$('pass').value});
+};
+$('stop').onsubmit=e=>{e.preventDefault();request('stop',{pass:$('key').value,end:state.end})};
+$('reset').onclick=()=>{if(confirm('기존 암호를 지울까? 이번 달 해제 횟수는 그대로야.'))request('reset')};
+
+
+function closePanel(){
+ $('veil').hidden=true;
+ for(const id of ['key','pass','again'])$(id).value='';
+}
+$('open').onclick=()=>{$('veil').hidden=false;request('read')};
+$('close').onclick=closePanel;
+$('veil').onclick=e=>{if(e.target===$('veil'))closePanel()};
+root.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')closePanel()});
+async function sync(){
+ if(document.hidden||busy)return;
+ try{
+ const s=await dispatch({type:'read'});
+ if(busy)return;
+ if(!state || state.end!==s.end || state.left!==s.left || state.ready!==s.ready)await request('read');
+ }catch{$('open').textContent='쉼표 · 저장 오류'}
+}
+document.addEventListener('visibilitychange',sync);
+window.addEventListener('pageshow',sync);
+setInterval(()=>{if(!document.hidden){tick();paint()}},1000);
+setInterval(sync,3000);
+request('read');
+})();
