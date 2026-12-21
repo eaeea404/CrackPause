@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.4.1
+// @version      1.5.0
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -23,6 +23,22 @@ async function derive(pass,salt){
  return [...new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:new Uint8Array(salt),iterations:600000,hash:'SHA-256'},key,256))];
 }
 const DAY=86400000;
+const kday=t=>Math.floor((t+32400000)/DAY);
+const midnight=t=>(kday(t)+1)*DAY-32400000;
+function remaining(s,t){
+ const limit=s.prefs?.limit||0;
+ return !limit||s.exempt===kday(t)?null:Math.max(0,limit*60000-(s.log?.[kday(t)]?.ms||0));
+}
+function report(s,now){
+ const d=kday(now),mon=d-(d+3)%7;
+ let week=0,month=0;
+ for(const [key,row] of Object.entries(s.log)){
+  if(+key>=mon&&+key<=d)week+=row.ms;
+  if(new Date(key*DAY).toISOString().slice(0,7)===monthKey())month+=row.ms;
+ }
+ return {prefs:s.prefs,today:s.log[d]?.ms||0,count:s.log[d]?.count||0,week,month,
+  leftMs:remaining(s,now),day:d,history:Array.from({length:7},(_,i)=>s.log[d-6+i]?.ms||0)};
+}
 function windowsFor(s,now){
  const day=Math.floor((now+32400000)/DAY);
  const ranges=[];
@@ -34,6 +50,7 @@ function windowsFor(s,now){
    if(b>now&&a>=(r.skip||0))ranges.push([a,b]);
   }
  }
+ if(remaining(s,now)===0)ranges.push([now,midnight(now)]);
  if(s.end>now)ranges.push([now,s.end]);
  const merged=[];
  for(const range of ranges.sort((a,b)=>a[0]-b[0])){
@@ -51,10 +68,58 @@ function timing(s){
 async function run(m,sender){
  const {state:s={end:0,used:{}}}=await db.get('state');
  s.rules??=[];
- const view=()=>({...timing(s),rules:s.rules,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
+ s.prefs??={track:false,limit:0,remind:0,warn:false,grace:false};
+ s.log??={};
+ const view=()=>({...timing(s),...report(s,Date.now()),rules:s.rules,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
  if(m.type==='read')return view();
-
+ if(m.type==='claim'){
+  if(!s.prefs.grace||!m.end||timing(s).end!==m.end||s.claimed===m.end)return {ok:false};
+  s.claimed=m.end;
+  await db.set({state:s});
+  return {ok:true};
+ }
+ if(m.type==='beat'){
+  if(!s.prefs.track)return view();
+  const now=Date.now(),d=kday(now),prev=s.last||0;
+  const row=day=>s.log[day]??={ms:0,count:0};
+  let notice='',changed=false;
+  if(m.sent){row(d).count++;changed=true}
+  if(m.ms>0&&Number.isFinite(m.ms)){
+   const start=Math.max(prev,now-Math.min(8000,m.ms));
+   if(start<now){
+    const boundary=midnight(start);
+    row(kday(start)).ms+=Math.min(now,boundary)-start;
+    if(boundary<now)row(d).ms+=now-boundary;
+    s.last=now;changed=true;
+   }
+  }
+  if(changed){
+   const freq=s.prefs.remind*60000;
+   if(freq&&row(d).ms>=(row(d).notified||0)+freq){
+    row(d).notified=Math.floor(row(d).ms/freq)*freq;
+    notice='오늘 크랙 사용 '+Math.floor(row(d).ms/60000)+'분 · 메시지 약 '+row(d).count+'개';
+   }
+   for(const key in s.log)if(+key<d-34)delete s.log[key];
+   await db.set({state:s});
+  }
+  return {...view(),notice};
+ }
  const active=()=>!!timing(s).end;
+ if(m.type==='prefs'){
+  if(active())return {error:'잠금이 끝나면 변경할 수 있어.'};
+  const {track,limit,remind,warn,grace}=m;
+  if(![limit,remind].every(x=>Number.isInteger(x)&&x>=0&&x<=1440))return {error:'시간은 1~1440분으로 입력해 줘.'};
+  if(limit&&!s.hash){
+   if(!m.pass||m.pass.trim().length<4)return {error:'일일 한도를 쓰려면 해제 암호를 설정해 줘.'};
+   s.salt=[...crypto.getRandomValues(new Uint8Array(16))];
+   s.hash=await derive(m.pass,s.salt);
+   if(active())return view();
+  }
+  if(limit!==s.prefs.limit)delete s.exempt;
+  const r=s.log[kday(Date.now())];
+  if(r&&remind!==s.prefs.remind)r.notified=remind?Math.floor(r.ms/(60000*remind))*60000:0;
+  s.prefs={track:!!(track||limit||remind),limit,remind,warn:!!warn,grace:!!grace};
+ }else
  if(['start','add','toggle','remove'].includes(m.type)){
   if(active())return {error:'잠금 중에는 예약을 변경할 수 없어.'};
   if(!s.hash){
@@ -91,9 +156,10 @@ async function run(m,sender){
   if(!view().left)return view();
   s.used[k]=(s.used[k]||0)+1;
   for(const r of s.rules)if(r.on)r.skip=m.end;
-  s.end=0;
+  if(remaining(s,Date.now())===0)s.exempt=kday(Date.now());
+  s.end=0;delete s.claimed;
  }else if(m.type==='reset'&&!active()){
-  if(s.rules.some(r=>r.on))return {error:'예약을 모두 끈 뒤 암호를 다시 설정해 줘.'};
+  if(s.prefs.limit||s.rules.some(r=>r.on))return {error:'예약과 일일 한도를 끈 뒤 암호를 다시 설정해 줘.'};
   delete s.hash;delete s.salt;
  }else return view();
  await db.set({state:s});
@@ -132,12 +198,24 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 .rule button{width:auto;padding:7px;font-size:12px}
 #upcoming{color:#5641ce;font-weight:650}
 #setup{margin:10px 0}
+#mode button{font-size:13px;padding:10px 1px}
+#usage{font-size:13px}
+#totals,#bars{display:flex;gap:5px;text-align:center}
+#totals>div,#bars>div{flex:1;min-width:0;font-size:11px}
+#totals>div{background:#ece8ff;border-radius:10px;padding:9px 1px}
+#totals b{display:block;font-size:13px;color:#433490}
+#bars{align-items:flex-end;padding:10px 4px;background:white;border-radius:12px}
+#bars i{display:block;width:55%;margin:4px auto;background:#7761db;border-radius:4px}
+#options label{display:flex;align-items:center;gap:5px;padding:7px 0}
+#options input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#5945bc}
+#options input[type=number]{width:68px;padding:6px 1px;text-align:center;margin-left:auto;font-size:16px}
+#saved,#remaining{color:#493892;font-weight:600}
 </style><button id="open" type="button" aria-label="크랙 쉼표 설정"></button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
 <header>Ⅱ　크랙 쉼표<span id="count"></span><button id="close" aria-label="닫기">✕</button></header>
 <div id="setup"><b>처음 한 번만 해제 암호 설정</b>
 <input type="password" id="pass" placeholder="전용 암호 4자 이상" autocomplete="new-password" maxlength="128" aria-label="새 암호">
 <input type="password" id="again" placeholder="암호 다시 입력" autocomplete="new-password" maxlength="128" aria-label="암호 확인"></div>
-<div id="mode" hidden><button id="nowTab">지금 잠금</button><button id="repeatTab">예약 잠금</button></div>
+<div id="mode" hidden><button id="nowTab">지금 잠금</button><button id="repeatTab">예약 잠금</button><button id="usageTab">사용 관리</button></div>
 <form id="start" hidden>
 <h2>얼마나 쉴까?</h2>
 <div class="row"><input id="h" type="number" min="0" max="24" value="0"><label for="h">시간</label><input id="m" type="number" min="0" max="59" value="30"><label for="m">분</label></div>
@@ -164,6 +242,22 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 <button class="primary">잠금 해제 · 1회 사용</button>
 </form>
 <p id="limit" hidden>이번 달 해제 기회를 모두 썼어. 시간이 끝나면 자동으로 풀려.</p>
+</section>
+<section id="usage" hidden>
+<div id="totals"><div>오늘<b id="today"></b></div><div>이번 주<b id="week"></b></div><div>이번 달<b id="monthSum"></b></div></div>
+<p id="remaining"></p><div id="bars"></div>
+<p>최근 7일 · 한국 시간 기준 · 월요일 시작</p>
+<div id="options">
+<label><input type="checkbox" id="track">사용 시간과 메시지 수 집계</label>
+<label><input type="checkbox" id="remind">현실 자각 알림<input id="every" type="number" min="1" max="1440" value="30" aria-label="알림 간격">분마다</label>
+<label><input type="checkbox" id="cap">하루 사용 한도<input id="budget" type="number" min="1" max="1440" value="120" aria-label="하루 한도">분</label>
+<p>알림이나 한도를 켜면 집계도 켜져. 한도에 도달하면 자정까지 입력이 잠겨.</p>
+<label><input type="checkbox" id="warn">잠금 10분·5분·1분 전 화면 알림</label>
+<label><input type="checkbox" id="grace">작성 중인 메시지 한 번 전송 허용</label>
+<p>잠금 시 작성 중이면 최대 2분간 마무리할 수 있어. 전송하거나 새로고침하면 바로 잠겨.</p>
+<button class="primary" id="saveUsage">사용 설정 저장</button>
+</div>
+<p id="saved" role="status"></p>
 </section>
 <p id="error" role="alert"></p>
 <footer><small>매월 1일 0시 기준 3회 충전 · 한국 시간<br>자동 종료와 암호 오류는 횟수 차감 없음</small></footer>
@@ -196,8 +290,125 @@ document.documentElement.append(host);
   }
   return false;
  }
+ const sendRequest=m=>dispatch(m);
+ let prefs={},lastActive=Date.now(),lastBeat=0,ready=false,wasLocked=false;
+ let ticket=null,pending=false,toast,hideToast,warningKey='',sending=false,dirty=null;
+ const ink=e=>!!(e&&(e.value??e.textContent??'').trim());
+ const foreground=()=>!document.hidden&&document.hasFocus();
+ const usable=()=>foreground()&&Date.now()-lastActive<120000;
+ function notify(text,ms=6000){
+  if(document.hidden||!document.documentElement)return;
+  if(!toast){
+   toast=document.createElement('div');toast.setAttribute('role','status');
+   toast.style.cssText='all:initial;position:fixed;top:calc(12px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);font:600 13px/1.55 system-ui;text-align:center;color:white;background:#352d56f5;border-radius:16px;padding:10px 16px;box-shadow:0 4px 16px #0002;pointer-events:none;width:max-content;max-width:80vw;z-index:2147483646';
+  }
+  toast.textContent=text;
+  if(!toast.isConnected)document.documentElement.append(toast);
+  clearTimeout(hideToast);hideToast=setTimeout(()=>toast.remove(),ms);
+ }
+ function warning(s){
+  if(s.notice)notify(s.notice);
+  if(!prefs.warn||s.end||!foreground())return;
+  const schedule=s.next?s.next-Date.now():Infinity;
+  const budget=s.leftMs??Infinity;
+  const remaining=Math.min(schedule,budget);
+  const level=[1,5,10].find(k=>remaining>0&&remaining<=k*60000);
+  const key=(schedule<=budget?'예약 '+s.next:'한도 '+s.day+' '+prefs.limit)+'/'+level;
+  if(!level||key===warningKey)return;
+  warningKey=key;
+  notify((s.notice?s.notice+' · ':'')+(schedule<=budget?'예약 잠금':'일일 한도')+'까지 약 '+Math.ceil(remaining/60000)+'분'+(prefs.grace?' · 작성 중이면 마지막 한 턴 가능':''));
+ }
+ function allowed(){
+  return ticket&&ticket.el.isConnected&&ticket.url===location.href&&ticket.until>Date.now()&&effectiveEnd()>Date.now();
+ }
+ function checkGrace(){
+  const locked=effectiveEnd()>Date.now();
+  if(!locked){ticket=null;wasLocked=false;return}
+  if(ticket&&(!allowed()||(!ink(ticket.el)&&!sending)))ticket=null;
+  if(wasLocked)return;
+  wasLocked=true;
+  if(!ready||!prefs.grace||document.hidden||!dirty||!dirty.isConnected||!visible(dirty)||!ink(dirty))return;
+  const el=dirty,until=Math.min(effectiveEnd(),Date.now()+120000),url=location.href;
+  pending=true;
+  sendRequest({type:'claim',end:effectiveEnd()}).then(result=>{
+   if(result?.ok&&ink(el)&&el.isConnected&&effectiveEnd()>Date.now()){
+    ticket={el,url,until};
+    notify('작성 중인 메시지 1회 전송 가능 · 최대 2분',8500);
+   }
+  }).catch(()=>{}).finally(()=>{pending=false;paint()});
+ }
+ function update(s){
+  if(!Number.isFinite(s?.end))return;
+  prefs=s.prefs||prefs;end=s.end;next=s.next;nextEnd=s.nextEnd;
+  if(!ready&&prefs.track&&foreground())lastBeat=Date.now();
+  checkGrace();ready=true;warning(s);paint();
+ }
+ const activity=()=>{lastActive=Date.now()};
+ for(const type of ['keydown','pointerdown','touchstart','wheel','scroll'])window.addEventListener(type,activity,{capture:true,passive:true});
+ window.addEventListener('input',ev=>{
+  if(!(ev.target instanceof Element))return;
+  const el=ev.target.closest(fields);
+  if(!composer(el))return;
+  activity();
+  if(!effectiveEnd()||effectiveEnd()<=Date.now())dirty=ink(el)?el:null;
+  else if(ticket?.el===el&&!ink(el)&&!sending){ticket=null;paint()}
+ },true);
+ function watchSend(el){
+  if(sending||!ink(el))return;
+  sending=1;
+  let attempts=0;
+  function inspect(){
+   if(!el.isConnected||!ink(el)){
+    sending=false;dirty=null;
+    if(ticket){ticket=null;notify('마지막 한 턴 종료 · 입력이 잠겼어.',3000);paint()}
+    if(prefs.track)sendRequest({type:'beat',sent:true}).catch(()=>{});
+   }else if(++attempts<40)setTimeout(inspect,50);
+   else sending=false;
+  }
+  setTimeout(inspect,0);
+ }
+ function handleTurn(ev){
+  const t=ev.target;
+  if(!(t instanceof Element))return;
+  const enter=ev.type==='keydown'&&ev.key==='Enter'&&!ev.isComposing&&!ev.shiftKey&&ev.keyCode!==229;
+  const click=ev.type==='click'&&send(t.closest(buttons));
+  const submit=ev.type==='submit'&&[...t.querySelectorAll(fields)].some(composer);
+  if(!enter&&!click&&!submit)return;
+  const el=enter?t.closest(fields):(ticket?.el||dirty);
+  if(!composer(el)||!ink(el))return;
+  if(effectiveEnd()>Date.now()&&(!allowed()||ticket.el!==el))return;
+  if(ticket&&sending&&!submit&&!(click&&sending===1)){ev.preventDefault();ev.stopImmediatePropagation();return}
+  watchSend(el);
+  if(sending&&(click||submit))sending=2;
+ }
+ let inFlight=false;
+ async function pulse(){
+  if(inFlight||document.hidden)return;
+  const now=Date.now(),active=usable();
+  const ms=active&&lastBeat&&now-lastBeat<=8000?now-lastBeat:0;
+  lastBeat=active?now:0;
+  if(!prefs.track&&!prefs.warn&&!true&&!(next&&next<=now)&&!(end&&end<=now))return;
+  inFlight=true;
+  try{
+   const s=await sendRequest(prefs.track&&ms?{type:'beat',ms}:{type:'read'});
+   if(!Number.isFinite(s?.end))return;
+   if(busy)return;
+   update(s);totals(s);
+   if(!state||state.end!==s.end||state.next!==s.next||state.day!==s.day||state.left!==s.left||state.ready!==s.ready||JSON.stringify(state.rules)!==JSON.stringify(s.rules)||JSON.stringify(state.prefs)!==JSON.stringify(s.prefs))await request('read');
+   else Object.assign(state,s);
+  }catch{}finally{inFlight=false}
+ }
+ window.addEventListener('blur',()=>{lastBeat=0});
+ window.addEventListener('focus',()=>{activity();lastBeat=0;pulse()});
+ document.addEventListener('visibilitychange',()=>{lastBeat=0;if(!document.hidden){activity();pulse()}});
+ setInterval(pulse,3000);
  function block(ev){
-  if(ev.composedPath().includes(host)||effectiveEnd()<=Date.now()||!(ev.target instanceof Element))return;
+  if(ev.composedPath().includes(host))return;
+  checkGrace();
+  if(prefs.track||ticket)handleTurn(ev);
+  if(allowed()&&ev.target instanceof Element&&(ticket.el.contains(ev.target)||send(ev.target.closest?.(buttons))||(ev.type==='submit'&&ev.target.contains(ticket.el))))return;
+
+  if(effectiveEnd()<=Date.now()||!(ev.target instanceof Element))return;
   const t=ev.target;
   if(composer(t.closest(fields))||send(t.closest(buttons))||
     (ev.type==='submit'&&[...t.querySelectorAll(fields)].some(composer))){
@@ -221,7 +432,8 @@ document.documentElement.append(host);
  function paint(){
   if(!document.documentElement)return;
   const n=Math.ceil((effectiveEnd()-Date.now())/1000);
-  if(n<=0){
+  checkGrace();
+  if(n<=0||allowed()||pending){
    if(!banner)return;
    watch.disconnect();
    banner.remove();style.remove();banner=null;
@@ -264,7 +476,7 @@ document.documentElement.append(host);
    width:box.width+'px',height:box.height+'px',borderRadius:Math.min(10,box.height/4)+'px',
    fontSize:Math.min(14,box.height*.78,box.width/6)+'px'});
  }
-function set(s){end=s.end;next=s.next;nextEnd=s.nextEnd;paint()}
+function set(s){update(s)}
 const $=id=>root.getElementById(id);
 let state,busy=false,month;
 const current=()=>new Date(Date.now()+32400000).toISOString().slice(0,7);
@@ -281,10 +493,11 @@ async function request(type,extra={}){
  $('error').textContent='';
  try{
   const s=await dispatch({type,...extra});
-  if(s.error){$('error').textContent=s.error;return}
+  $('saved').textContent='';if(s.error){$('error').textContent=s.error;return}
   state=s;set(s);month=current();
   const on=s.end>Date.now();
   $('count').textContent='이번 달 해제 '+s.left+'/3회 남음';
+  totals(s);if(type==='prefs'){loadPrefs();$('saved').textContent='설정을 저장했어.'}
   renderRules();$('locked').hidden=!on;
   $('setup').hidden=s.ready||on;$('reset').hidden=!s.ready;
   $('stop').hidden=!s.left;$('limit').hidden=!!s.left;
@@ -297,19 +510,59 @@ async function request(type,extra={}){
 root.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
  $('h').value=Math.floor(b.dataset.min/60);$('m').value=b.dataset.min%60;
 });
+let usageOpen=false;
+function duration(ms){
+ const min=Math.floor(ms/60000);
+ return min>=60?Math.floor(min/60)+'시간 '+min%60+'분':min+'분';
+}
+function totals(s){
+ if(!s.prefs)return;
+ $('today').textContent=duration(s.today);
+ $('week').textContent=duration(s.week);
+ $('monthSum').textContent=duration(s.month);
+ $('remaining').textContent='오늘 메시지 약 '+s.count+'개 · '+(!s.prefs.track?'집계 꺼짐':s.leftMs===null?'한도 없음':'잔여 '+Math.ceil(s.leftMs/60000)+'분');
+ $('bars').replaceChildren();
+ const max=Math.max(...s.history,60000);
+ s.history.forEach((ms,i)=>{
+  const col=document.createElement('div'),bar=document.createElement('i');
+  bar.style.height=Math.max(2,ms/max*45)+'px';
+  col.append(Math.floor(ms/60000)+'분',bar,'일월화수목금토'[(s.day-6+i+4)%7]);
+  $('bars').append(col);
+ });
+}
+function loadPrefs(){
+ const p=state.prefs;
+ if(!p)return;
+ for(const k of ['track','warn','grace'])$(k).checked=p[k];
+ $('cap').checked=!!p.limit;$('budget').value=p.limit||120;
+ $('remind').checked=!!p.remind;$('every').value=p.remind||30;
+}
+$('usageTab').onclick=()=>{usageOpen=true;modes();loadPrefs();$('error').textContent='';$('saved').textContent=''};
+$('saveUsage').onclick=()=>{
+ const limit=$('cap').checked?Number($('budget').value):0,remind=$('remind').checked?Number($('every').value):0;
+ if(($('cap').checked&&!limit)||($('remind').checked&&!remind)){$('error').textContent='1~1440분으로 설정해 줘.';return}
+ if(limit&&state.today>=limit*60000&&!confirm('이미 한도를 넘겨서 바로 잠겨. 저장할까?'))return;
+ modify('prefs',{limit,remind,track:$('track').checked,warn:$('warn').checked,grace:$('grace').checked});
+};
+$('warn').onchange=()=>{if($('warn').checked)$('grace').checked=true};
+for(const id of ['remind','cap'])$(id).onchange=()=>{if($(id).checked)$('track').checked=true};
+$('track').onchange=()=>{if(!$('track').checked){$('remind').checked=false;$('cap').checked=false}};
 let recurring=false,days=127;
 const dayNames='일월화수목금토';
 const order=[1,2,3,4,5,6,0];
 function modes(){
  const on=state.end>Date.now();
  $('mode').hidden=on;
- $('start').hidden=on||recurring;
- $('schedule').hidden=on||!recurring;
- $('nowTab').setAttribute('aria-pressed',!recurring);
- $('repeatTab').setAttribute('aria-pressed',recurring);
+ $('start').hidden=on||recurring||usageOpen;
+ $('usage').hidden=!usageOpen&&!on;
+ $('options').hidden=on;
+ $('usageTab').setAttribute('aria-pressed',usageOpen);
+ $('schedule').hidden=on||!recurring||usageOpen;
+ $('nowTab').setAttribute('aria-pressed',!recurring&&!usageOpen);
+ $('repeatTab').setAttribute('aria-pressed',recurring&&!usageOpen);
 }
-$('nowTab').onclick=()=>{recurring=false;modes();$('error').textContent=''};
-$('repeatTab').onclick=()=>{recurring=true;modes();$('error').textContent=''};
+$('nowTab').onclick=()=>{usageOpen=false;recurring=false;modes();$('error').textContent=''};
+$('repeatTab').onclick=()=>{usageOpen=false;recurring=true;modes();$('error').textContent=''};
 function makeButton(label,action,pressed){
  const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=action;
  if(pressed!==undefined)b.setAttribute('aria-pressed',pressed);
@@ -419,17 +672,7 @@ handle.onclick=e=>{
 $('close').onclick=closePanel;
 $('veil').onclick=e=>{if(e.target===$('veil'))closePanel()};
 root.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')closePanel()});
-async function sync(){
- if(document.hidden||busy)return;
- try{
- const s=await dispatch({type:'read'});
- if(busy)return;
- if(!state || state.end!==s.end || state.left!==s.left || state.ready!==s.ready || JSON.stringify(state.rules)!==JSON.stringify(s.rules) || state.next!==s.next)await request('read');
- }catch{$('open').title='쉼표 · 저장 오류'}
-}
-document.addEventListener('visibilitychange',sync);
-window.addEventListener('pageshow',sync);
+window.addEventListener('pageshow',pulse);
 setInterval(()=>{if(!document.hidden){tick();paint()}},1000);
-setInterval(sync,3000);
 request('read');
 })();
