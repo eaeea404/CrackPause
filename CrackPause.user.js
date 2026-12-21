@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.5.1
+// @version      1.6.0
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -29,15 +29,21 @@ function remaining(s,t){
  const limit=s.prefs?.limit||0;
  return !limit||s.exempt===kday(t)?null:Math.max(0,limit*60000-(s.log?.[kday(t)]?.ms||0));
 }
+function earliest(d){
+ const now=new Date(d*DAY);
+ return Date.UTC(now.getUTCFullYear()-1,now.getUTCMonth(),1)/DAY;
+}
 function report(s,now){
  const d=kday(now),mon=d-(d+3)%7;
- let week=0,month=0;
+ let week=0,month=0;const firstDay=earliest(d),records={};
  for(const [key,row] of Object.entries(s.log)){
+  if(+key<firstDay||+key>d)continue;
+  records[key]=[row.ms,row.count||0];
   if(+key>=mon&&+key<=d)week+=row.ms;
   if(new Date(key*DAY).toISOString().slice(0,7)===monthKey())month+=row.ms;
  }
  return {prefs:s.prefs,today:s.log[d]?.ms||0,count:s.log[d]?.count||0,week,month,
-  leftMs:remaining(s,now),day:d,history:Array.from({length:7},(_,i)=>s.log[d-6+i]?.ms||0)};
+  leftMs:remaining(s,now),day:d,firstDay,records,history:Array.from({length:7},(_,i)=>s.log[d-6+i]?.ms||0)};
 }
 function windowsFor(s,now){
  const day=Math.floor((now+32400000)/DAY);
@@ -99,7 +105,7 @@ async function run(m,sender){
     row(d).notified=Math.floor(row(d).ms/freq)*freq;
     notice='오늘 크랙 사용 '+Math.floor(row(d).ms/60000)+'분 · 메시지 약 '+row(d).count+'개';
    }
-   for(const key in s.log)if(+key<d-34)delete s.log[key];
+   for(const key in s.log)if(+key<earliest(d))delete s.log[key];
    await db.set({state:s});
   }
   return {...view(),notice};
@@ -216,6 +222,25 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 #options input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#5945bc}
 #options input[type=number]{width:68px;padding:6px 1px;text-align:center;margin-left:auto;font-size:16px}
 #saved,#remaining{color:#493892;font-weight:600}
+#stop{margin:0}#stop .primary{display:block;margin-top:18px}
+#locked:not([hidden])+#usage{padding-top:22px}
+#totals{gap:8px}
+#remaining{margin:12px 0 16px}
+#periods{display:flex;gap:6px;padding:4px;background:#ebe9f5;border-radius:13px}
+#periods button{background:transparent;border:none;color:#655f7c;min-height:38px}
+#periods button[aria-pressed=true]{background:white;color:#5039af;box-shadow:0 1px 4px #30265a1c}
+#browse{display:flex;align-items:center;justify-content:space-between;margin:12px 0}
+#browse button{width:40px;height:40px;font:22px/1 system-ui;padding:0;color:#513bc1}
+#browse button:disabled{opacity:.32}
+#range{font-size:13px}
+#periodSummary{font-weight:650;text-align:center;margin-bottom:10px}
+#bars{gap:2px;padding:12px 4px}
+#bars>div{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:10px;color:#524a70}
+#bars i{width:50%;margin:6px auto;background:#7965d9}
+#caption{margin:10px 0 18px;text-align:center;font-size:11px}
+#options{border-top:1px solid #dedce9;padding-top:10px}
+#options label{padding:10px 0}
+#reset{margin-top:8px}
 </style><button id="open" type="button" aria-label="크랙 쉼표 설정"></button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
 <header>Ⅱ　크랙 쉼표<span id="count"></span><button id="close" aria-label="닫기">✕</button></header>
 <div id="setup"><b>처음 한 번만 해제 암호 설정</b>
@@ -251,8 +276,12 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 </section>
 <section id="usage" hidden>
 <div id="totals"><div>오늘<b id="today"></b></div><div>이번 주<b id="week"></b></div><div>이번 달<b id="monthSum"></b></div></div>
-<p id="remaining"></p><div id="bars"></div>
-<p>최근 7일 · 한국 시간 기준 · 월요일 시작</p>
+<p id="remaining"></p><div id="periods"><button id="weekly" type="button">일주일</button><button id="monthly" type="button">한 달</button></div>
+<div id="browse"><button id="older" aria-label="이전 기간" type="button">‹</button><strong id="range"></strong><button id="newer" aria-label="다음 기간" type="button">›</button></div>
+<div id="periodSummary"></div>
+<div id="bars"></div>
+<p id="caption"></p>
+
 <div id="options">
 <label><input type="checkbox" id="track">사용 시간과 메시지 수 집계</label>
 <label><input type="checkbox" id="remind">현실 자각 알림<input id="every" type="number" min="1" max="1440" value="30" aria-label="알림 간격">분마다</label>
@@ -520,7 +549,7 @@ async function request(type,extra={}){
   $('until').textContent=new Date(s.end).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' 종료';
   if(clearSecrets)for(const id of ['key','pass','again'])$(id).value='';
  }catch{$('error').textContent='확장 프로그램을 다시 열어 줘.'}
- finally{busy=false;root.querySelectorAll('button').forEach(b=>b.disabled=false)}
+ finally{busy=false;root.querySelectorAll('button').forEach(b=>b.disabled=false);drawPeriod()}
  tick();
 }
 root.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
@@ -531,20 +560,61 @@ function duration(ms){
  const min=Math.floor(ms/60000);
  return min>=60?Math.floor(min/60)+'시간 '+min%60+'분':min+'분';
 }
+let periodData,monthlyView=false,periodOffset=0,chartSignature='';
+function drawPeriod(){
+ if(!periodData)return;
+ const {day,records={},firstDay}=periodData;
+ const unit=86400000, date=d=>new Date(d*unit);
+ const today=date(day),year=today.getUTCFullYear(),m=today.getUTCMonth();
+ const monday=day-(day+3)%7;
+ const from=monthlyView?Date.UTC(year,m+periodOffset,1)/unit:monday+7*periodOffset;
+ const to=monthlyView?Date.UTC(year,m+periodOffset+1,1)/unit-1:from+6;
+ const a=date(from),b=date(to);
+ const short=d=>(d.getUTCMonth()+1)+'.'+d.getUTCDate();
+ $('older').disabled=from<=firstDay;
+ $('newer').disabled=periodOffset>=0;
+ $('weekly').setAttribute('aria-pressed',!monthlyView);
+ $('monthly').setAttribute('aria-pressed',monthlyView);
+ const sig=[day,from,to,firstDay,JSON.stringify(records)].join('/');
+ if(sig===chartSignature)return;
+ chartSignature=sig;
+ $('range').textContent=a.getUTCFullYear()+'년 '+(monthlyView?(a.getUTCMonth()+1)+'월':short(a)+' – '+short(b));
+ const buckets=[];
+ let total=0,messages=0,actual=0;
+ for(let i=from;i<=to;i++){
+  const j=Math.floor((i-from)/(monthlyView?7:1));
+  const group=buckets[j]??={ms:0,label:monthlyView?(i===to?String(i-from+1):(i-from+1)+'~'+(Math.min(i+6,to)-from+1)):'월화수목금토일'[j],present:false};
+  if(i>day||i<firstDay||!records[i])continue;
+  const [ms,count]=records[i];
+  total+=ms;messages+=count;actual++;group.ms+=ms;group.present=true;
+ }
+ const peak=Math.max(60000,...buckets.map(g=>g.ms));
+ $('periodSummary').textContent=actual?'총 '+(total<60000&&total>0?'1분 미만':duration(total))+' · 메시지 약 '+messages+'개':'이 기간에 집계된 기록이 없어';
+ $('bars').replaceChildren();
+ buckets.forEach(({ms,label,present})=>{
+  const col=document.createElement('div'),bar=document.createElement('i');
+  bar.style.height=Math.max(2,ms/peak*54)+'px';
+  if(!present)bar.style.background='#dedbe9';
+  const min=Math.floor(ms/60000);
+  const value=!present?'–':ms>0&&min===0?'<1분':min>=60?Math.floor(min/60)+':'+String(min%60).padStart(2,'0'):min+'분';
+  col.setAttribute('aria-label',label+(monthlyView?'일':'요일')+' '+(present?duration(ms):'기록 없음'));
+  col.append(value,bar,label);
+  $('bars').append(col);
+ });
+ $('caption').textContent=(monthlyView?'날짜별 구간':'월요일 시작')+' · 시간:분 · – 기록 없음';
+}
+for(const [id,mode] of [['weekly',false],['monthly',true]])$(id).onclick=()=>{
+ monthlyView=mode;periodOffset=0;drawPeriod();
+};
+$('older').onclick=()=>{if(!$('older').disabled){periodOffset--;drawPeriod()}};
+$('newer').onclick=()=>{if(periodOffset<0){periodOffset++;drawPeriod()}};
 function totals(s){
  if(!s.prefs)return;
  $('today').textContent=duration(s.today);
  $('week').textContent=duration(s.week);
  $('monthSum').textContent=duration(s.month);
  $('remaining').textContent='오늘 메시지 약 '+s.count+'개 · '+(!s.prefs.track?'집계 꺼짐':s.leftMs===null?'한도 없음':'잔여 '+Math.ceil(s.leftMs/60000)+'분');
- $('bars').replaceChildren();
- const max=Math.max(...s.history,60000);
- s.history.forEach((ms,i)=>{
-  const col=document.createElement('div'),bar=document.createElement('i');
-  bar.style.height=Math.max(2,ms/max*45)+'px';
-  col.append(Math.floor(ms/60000)+'분',bar,'일월화수목금토'[(s.day-6+i+4)%7]);
-  $('bars').append(col);
- });
+ periodData=s;drawPeriod();
 }
 function loadPrefs(){
  const p=state.prefs;
