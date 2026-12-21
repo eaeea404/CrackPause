@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.1.0
+// @version      1.2.0
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -205,7 +205,64 @@ function closePanel(){
  $('veil').hidden=true;
  for(const id of ['key','pass','again'])$(id).value='';
 }
-$('open').onclick=()=>{$('veil').hidden=false;request('read')};
+const handle=$('open');
+handle.title='짧게 누르면 설정 · 꾹 누르면 이동';
+handle.style.cssText='touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;cursor:grab;white-space:nowrap';
+let gesture=null,position=null,skipClick=false;
+const clamp=v=>Math.min(1,Math.max(0,v));
+function bounds(){
+ const v=window.visualViewport;
+ return {x:(v?.offsetLeft||0)+8,y:(v?.offsetTop||0)+8,
+ w:Math.max(1,(v?.width||innerWidth)-handle.offsetWidth-16),
+ h:Math.max(1,(v?.height||innerHeight)-handle.offsetHeight-16)};
+}
+function place(){
+ if(!position)return;
+ const b=bounds();
+ Object.assign(host.style,{right:'auto',left:b.x+clamp(position.x)*b.w+'px',top:b.y+clamp(position.y)*b.h+'px'});
+}
+GM.getValue('buttonPosition',null).then(p=>{
+ if(!gesture&&!position&&Number.isFinite(p?.x)&&Number.isFinite(p?.y)){position=p;place()}
+}).catch(()=>{});
+window.addEventListener('resize',place);
+window.visualViewport?.addEventListener('resize',place);
+window.visualViewport?.addEventListener('scroll',place);
+handle.oncontextmenu=e=>e.preventDefault();
+handle.onpointerdown=e=>{
+ if(gesture||!e.isPrimary||e.button!==0)return;
+ skipClick=false;
+ const r=handle.getBoundingClientRect();
+ const g=gesture={id:e.pointerId,x:e.clientX,y:e.clientY,dx:e.clientX-r.left,dy:e.clientY-r.top};
+ handle.setPointerCapture(e.pointerId);
+ g.timer=setTimeout(()=>{
+  g.active=true;skipClick=true;
+  handle.style.cursor='grabbing';handle.style.outline='3px solid #b8aaff';
+ },400);
+};
+handle.onpointermove=e=>{
+ const g=gesture;
+ if(!g||g.id!==e.pointerId)return;
+ if(!g.active){
+  if(Math.hypot(e.clientX-g.x,e.clientY-g.y)>10){clearTimeout(g.timer);skipClick=true}
+  return;
+ }
+ const b=bounds();
+ position={x:clamp((e.clientX-g.dx-b.x)/b.w),y:clamp((e.clientY-g.dy-b.y)/b.h)};
+ g.moved=true;place();
+};
+function finishMove(e){
+ const g=gesture;
+ if(!g||g.id!==e.pointerId)return;
+ clearTimeout(g.timer);gesture=null;
+ handle.style.cursor='grab';handle.style.outline='';
+ if(g.moved)GM.setValue('buttonPosition',position).catch(()=>{handle.title='위치를 저장하지 못했어. 다시 옮겨 줘.'});
+}
+handle.onpointerup=handle.onpointercancel=handle.onlostpointercapture=finishMove;
+handle.onclick=e=>{
+ if(skipClick&&e.detail!==0){skipClick=false;e.preventDefault();return}
+ $('veil').hidden=false;request('read');
+};
+
 $('close').onclick=closePanel;
 $('veil').onclick=e=>{if(e.target===$('veil'))closePanel()};
 root.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')closePanel()});
