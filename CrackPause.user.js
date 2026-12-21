@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.3.0
+// @version      1.4.0
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -22,32 +22,78 @@ async function derive(pass,salt){
  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveBits']);
  return [...new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:new Uint8Array(salt),iterations:600000,hash:'SHA-256'},key,256))];
 }
+const DAY=86400000;
+function windowsFor(s,now){
+ const day=Math.floor((now+32400000)/DAY);
+ const ranges=[];
+ for(let i=-1;i<=15;i++){
+  const base=(day+i)*DAY-32400000;
+  for(const r of s.rules){
+   if(!r.on||!(r.days&(1<<((day+i+4)%7))))continue;
+   const a=base+r.from*60000,b=base+r.to*60000+(r.to<r.from?DAY:0);
+   if(b>now&&a>=(r.skip||0))ranges.push([a,b]);
+  }
+ }
+ if(s.end>now)ranges.push([now,s.end]);
+ const merged=[];
+ for(const range of ranges.sort((a,b)=>a[0]-b[0])){
+  const last=merged[merged.length-1];
+  if(last&&range[0]<=last[1])last[1]=Math.max(last[1],range[1]);
+  else merged.push(range);
+ }
+ return merged;
+}
+function timing(s){
+ const now=Date.now(),list=windowsFor(s,now);
+ const end=list.length&&list[0][0]<=now?list.shift()[1]:0;
+ return {end,next:list[0]?.[0]||0,nextEnd:list[0]?.[1]||0};
+}
 async function run(m,sender){
  const {state:s={end:0,used:{}}}=await db.get('state');
- const view=()=>({end:s.end,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
+ s.rules??=[];
+ const view=()=>({...timing(s),rules:s.rules,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
  if(m.type==='read')return view();
 
- const active=()=>s.end>Date.now();
- if(m.type==='start'){
-  if(active())return {error:'이미 잠금 중이야.'};
-  if(!Number.isInteger(m.minutes)||m.minutes<1||m.minutes>1440)return {error:'1분부터 24시간까지 설정할 수 있어.'};
+ const active=()=>!!timing(s).end;
+ if(['start','add','toggle','remove'].includes(m.type)){
+  if(active())return {error:'잠금 중에는 예약을 변경할 수 없어.'};
   if(!s.hash){
-   if(!m.pass||m.pass.trim().length<4)return {error:'암호는 4자 이상 입력해 줘.'};
+   if(!m.pass||m.pass.trim().length<4)return {error:'해제 암호를 4자 이상 설정해 줘.'};
    s.salt=[...crypto.getRandomValues(new Uint8Array(16))];
    s.hash=await derive(m.pass,s.salt);
+   if(active())return view();
   }
-  s.end=Date.now()+60000*m.minutes;
+  if(m.type==='start'){
+   if(!Number.isInteger(m.minutes)||m.minutes<1||m.minutes>1440)return {error:'1분부터 24시간까지 설정할 수 있어.'};
+   s.end=Date.now()+60000*m.minutes;
+  }else{
+   if(m.type==='add'){
+    const {from,to,days}=m;
+    if(![from,to].every(v=>Number.isInteger(v)&&v>=0&&v<1440)||from===to)return {error:'시작과 종료 시각을 다르게 선택해 줘.'};
+    if(!Number.isInteger(days)||days<1||days>127)return {error:'반복할 요일을 골라 줘.'};
+    if(s.rules.some(r=>r.from===from&&r.to===to&&r.days===days))return {error:'이미 있는 예약이야.'};
+    s.rules.push({from,to,days,on:true});
+   }else{
+    const i=s.rules.findIndex(r=>JSON.stringify(r)===m.rule);
+    if(i<0)return view();
+    if(m.type==='remove')s.rules.splice(i,1);
+    else s.rules[i].on=!s.rules[i].on;
+   }
+   if(windowsFor({...s,rules:s.rules.map(r=>({...r,skip:0})),end:0},Date.now()).some(([a,b])=>b-a>=7*DAY))return {error:'일주일 내내 잠기지 않도록 빈 시간을 남겨 줘.'};
+  }
  }else if(m.type==='stop'){
-  if(!active()||s.end!==m.end)return view();
+  if(!active()||timing(s).end!==m.end)return view();
   if(!view().left)return {error:'이번 달 해제 기회를 모두 썼어.'};
   const check=await derive(m.pass,s.salt);
-  if(!active())return view();
+  if(timing(s).end!==m.end)return view();
   if(check.some((x,i)=>x!==s.hash[i]))return {error:'암호가 맞지 않아. 횟수는 그대로야.'};
   const k=monthKey();
   if(!view().left)return view();
   s.used[k]=(s.used[k]||0)+1;
+  for(const r of s.rules)if(r.on)r.skip=m.end;
   s.end=0;
  }else if(m.type==='reset'&&!active()){
+  if(s.rules.some(r=>r.on))return {error:'예약을 모두 끈 뒤 암호를 다시 설정해 줘.'};
   delete s.hash;delete s.salt;
  }else return view();
  await db.set({state:s});
@@ -72,23 +118,48 @@ article{background:#2f2654;color:white;text-align:center;border-radius:16px;padd
 #reset{border:none;background:none;color:#625b79;font-size:12px}
 footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:center}
 #error{color:#b12c50;font-weight:600}#error:empty{display:none}
-[hidden]{display:none!important}#panel{border-radius:20px;width:min(350px,94vw);max-height:85vh;max-height:85dvh;overflow:auto;box-shadow:0 10px 50px #0004;overscroll-behavior:contain}input{font-size:16px}#veil{position:fixed;inset:0;background:#16112e66;display:grid;place-items:center}#open{width:auto;background:#5141c2;color:white;padding:10px 14px;border:none;border-radius:24px;box-shadow:0 3px 10px #17133b33;font:600 14px system-ui}#close{width:38px;padding:6px} </style><button id="open">Ⅱ 쉼표</button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
+[hidden]{display:none!important}#panel{border-radius:20px;width:min(350px,94vw);max-height:85vh;max-height:85dvh;overflow:auto;box-shadow:0 10px 50px #0004;overscroll-behavior:contain}input{font-size:16px}#veil{position:fixed;inset:0;background:#16112e66;display:grid;place-items:center}#open{width:auto;background:#5141c2;color:white;padding:10px 14px;border:none;border-radius:24px;box-shadow:0 3px 10px #17133b33;font:600 14px system-ui}#close{width:38px;padding:6px} [hidden]{display:none!important}
+#mode{display:flex;gap:4px;background:#eae8f7;border-radius:12px;padding:4px;margin-bottom:16px}
+#mode button{background:transparent;border:0}
+#mode button[aria-pressed=true]{background:white;color:#513bc1;box-shadow:0 1px 4px #30265a22}
+.times,#days,.rule{display:flex;gap:5px;margin:12px 0;align-items:center}
+.times label{flex:1;min-width:0;font-size:12px}
+.times input{display:block;box-sizing:border-box;appearance:none;min-height:44px;font-size:16px;padding:7px;margin-top:4px}
+#days button{padding:8px 0}
+#days button[aria-pressed=true],.rule button[aria-pressed=true]{background:#5641ce;color:white}
+.rule{background:white;padding:10px;border-radius:12px}
+.rule div{flex:1;font-size:13px}
+.rule button{width:auto;padding:7px;font-size:12px}
+#upcoming{color:#5641ce;font-weight:650}
+#setup{margin:10px 0}
+</style><button id="open">Ⅱ 쉼표</button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
 <header>Ⅱ　크랙 쉼표<span id="count"></span><button id="close" aria-label="닫기">✕</button></header>
+<div id="setup"><b>처음 한 번만 해제 암호 설정</b>
+<input type="password" id="pass" placeholder="전용 암호 4자 이상" autocomplete="new-password" maxlength="128" aria-label="새 암호">
+<input type="password" id="again" placeholder="암호 다시 입력" autocomplete="new-password" maxlength="128" aria-label="암호 확인"></div>
+<div id="mode" hidden><button id="nowTab">지금 잠금</button><button id="repeatTab">예약 잠금</button></div>
 <form id="start" hidden>
 <h2>얼마나 쉴까?</h2>
 <div class="row"><input id="h" type="number" min="0" max="24" value="0"><label for="h">시간</label><input id="m" type="number" min="0" max="59" value="30"><label for="m">분</label></div>
 <div class="row"><button type="button" data-min="15">15분</button><button type="button" data-min="30">30분</button><button type="button" data-min="60">1시간</button><button type="button" data-min="120">2시간</button></div>
-<div id="setup"><b>처음 한 번만 해제 암호 설정</b>
-<input type="password" id="pass" placeholder="전용 암호 4자 이상" autocomplete="new-password" maxlength="128" aria-label="새 암호">
-<input type="password" id="again" placeholder="암호 다시 입력" autocomplete="new-password" maxlength="128" aria-label="암호 확인"></div>
 <p>1분~24시간 동안 모든 크랙 탭에서 채팅 입력을 잠가. 기존 대화는 계속 읽을 수 있어.</p>
 <button class="primary">지금 입력 잠그기</button>
 <button id="reset" type="button" hidden>해제 암호 다시 설정</button>
 </form>
+<section id="schedule" hidden>
+<h2>반복 잠금</h2>
+<p id="upcoming"></p>
+<div id="rules"></div>
+<div class="times"><label>시작<input id="from" type="time" value="12:00" required></label><label>종료<input id="to" type="time" value="13:00" required></label></div>
+<div id="days"></div>
+<p>한국 시간 기준 · 선택한 요일에 매주 반복해.<br>종료가 더 이르면 다음 날까지 잠겨.</p>
+<button type="button" class="primary" id="addRule">예약 추가</button>
+<p>현재 시간대에 해당하면 바로 잠겨. 겹치거나 이어지는 시간은 한 번의 잠금으로 처리해.</p>
+</section>
 <section hidden id="locked">
 <article>입력 잠금 중<div id="clock"></div><div id="until"></div></article>
 <form id="stop">
-<label for="key"><b>일찍 해제하기</b></label>
+<label for="key"><b>일찍 해제하기</b><p>이번 잠금만 풀리고 다음 예약은 유지돼.</p><b></b></label>
 <input id="key" type="password" autocomplete="off" placeholder="해제 암호 입력" required maxlength="128">
 <button class="primary">잠금 해제 · 1회 사용</button>
 </form>
@@ -99,7 +170,8 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 </div></div>`;
 document.documentElement.append(host);
 
- let end=0,banner,style;
+ let end=0,banner,style,next=0,nextEnd=0;
+ function effectiveEnd(){return next&&Date.now()>=next?nextEnd:end}
  const fields='textarea,input:is([type=text],:not([type]),[type=search]),[contenteditable]:not([contenteditable=false]),[role=textbox]';
  const buttons='button,[role=button],input[type=submit]';
  const visible=e=>e.getClientRects().length>0;
@@ -125,7 +197,7 @@ document.documentElement.append(host);
   return false;
  }
  function block(ev){
-  if(ev.composedPath().includes(host)||end<=Date.now()||!(ev.target instanceof Element))return;
+  if(ev.composedPath().includes(host)||effectiveEnd()<=Date.now()||!(ev.target instanceof Element))return;
   const t=ev.target;
   if(composer(t.closest(fields))||send(t.closest(buttons))||
     (ev.type==='submit'&&[...t.querySelectorAll(fields)].some(composer))){
@@ -137,7 +209,7 @@ document.documentElement.append(host);
   window.addEventListener(name,block,true);
  let frame=0;
  function schedulePaint(){
-  if(!frame && (banner||end>Date.now()))frame=requestAnimationFrame(()=>{frame=0;paint()});
+  if(!frame && (banner||effectiveEnd()>Date.now()))frame=requestAnimationFrame(()=>{frame=0;paint()});
  }
  window.addEventListener('scroll',schedulePaint,{capture:true,passive:true});
  window.addEventListener('resize',schedulePaint);
@@ -148,7 +220,7 @@ document.documentElement.append(host);
  });
  function paint(){
   if(!document.documentElement)return;
-  const n=Math.ceil((end-Date.now())/1000);
+  const n=Math.ceil((effectiveEnd()-Date.now())/1000);
   if(n<=0){
    if(!banner)return;
    watch.disconnect();
@@ -188,14 +260,14 @@ document.documentElement.append(host);
    width:box.width+'px',height:box.height+'px',borderRadius:Math.min(10,box.height/4)+'px',
    fontSize:Math.min(14,box.height*.78,box.width/6)+'px'});
  }
-function set(s){end=s.end;paint()}
+function set(s){end=s.end;next=s.next;nextEnd=s.nextEnd;paint()}
 const $=id=>root.getElementById(id);
 let state,busy=false,month;
 const current=()=>new Date(Date.now()+32400000).toISOString().slice(0,7);
 function tick(){
  if(!state||busy)return;
  const n=Math.ceil((state.end-Date.now())/1000);
- if(month!==current()||(! $('locked').hidden&&n<=0)){request('read');return}
+ if((state.next&&Date.now()>=state.next)||month!==current()||(! $('locked').hidden&&n<=0)){request('read');return}
  $('clock').textContent=[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(v=>String(v).padStart(2,'0')).join(':');
 }
 async function request(type,extra={}){
@@ -209,8 +281,8 @@ async function request(type,extra={}){
   state=s;set(s);month=current();
   const on=s.end>Date.now();
   $('count').textContent='이번 달 해제 '+s.left+'/3회 남음';
-  $('start').hidden=on;$('locked').hidden=!on;
-  $('setup').hidden=s.ready;$('reset').hidden=!s.ready;
+  renderRules();$('locked').hidden=!on;
+  $('setup').hidden=s.ready||on;$('reset').hidden=!s.ready;
   $('stop').hidden=!s.left;$('limit').hidden=!!s.left;
   $('until').textContent=new Date(s.end).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' 종료';
   for(const id of ['key','pass','again'])$(id).value='';
@@ -221,6 +293,54 @@ async function request(type,extra={}){
 root.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
  $('h').value=Math.floor(b.dataset.min/60);$('m').value=b.dataset.min%60;
 });
+let recurring=false,days=127;
+const dayNames='일월화수목금토';
+const order=[1,2,3,4,5,6,0];
+function modes(){
+ const on=state.end>Date.now();
+ $('mode').hidden=on;
+ $('start').hidden=on||recurring;
+ $('schedule').hidden=on||!recurring;
+ $('nowTab').setAttribute('aria-pressed',!recurring);
+ $('repeatTab').setAttribute('aria-pressed',recurring);
+}
+$('nowTab').onclick=()=>{recurring=false;modes();$('error').textContent=''};
+$('repeatTab').onclick=()=>{recurring=true;modes();$('error').textContent=''};
+function makeButton(label,action,pressed){
+ const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=action;
+ if(pressed!==undefined)b.setAttribute('aria-pressed',pressed);
+ return b;
+}
+for(const i of order){
+ const b=makeButton(dayNames[i],()=>{days^=1<<i;b.setAttribute('aria-pressed',!!(days&(1<<i)))},true);
+ $('days').append(b);
+}
+const fmt=t=>[Math.floor(t/60),t%60].map(x=>String(x).padStart(2,'0')).join(':');
+function renderRules(){
+ modes();
+ $('rules').replaceChildren();
+ $('upcoming').textContent=state.next?'다음 잠금 · '+new Date(state.next).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',weekday:'short',hour:'2-digit',minute:'2-digit'}):'켜진 예약 없음';
+ for(const r of state.rules){
+  const el=document.createElement('div'),label=document.createElement('div'),sub=document.createElement('small');
+  el.className='rule';
+  label.textContent=fmt(r.from)+' – '+(r.to<r.from?'익일 ':'')+fmt(r.to);
+  sub.textContent=r.days===127?'매일':order.filter(i=>r.days&(1<<i)).map(i=>dayNames[i]).join(' ');
+  label.append(document.createElement('br'),sub);
+  const rule=JSON.stringify(r);
+  el.append(label,makeButton(r.on?'켜짐':'꺼짐',()=>modify('toggle',{rule}),r.on),
+    makeButton('삭제',()=>{if(confirm('이 예약을 삭제할까?'))request('remove',{rule})}));
+  $('rules').append(el);
+ }
+}
+function modify(type,data){
+ if(!state.ready&&$('pass').value!==$('again').value){$('error').textContent='두 암호가 서로 달라.';return}
+ request(type,{...data,pass:$('pass').value});
+}
+function minutesOf(id){
+ const v=$(id).value;
+ return v?Number(v.slice(0,2))*60+Number(v.slice(3,5)):-1;
+}
+$('addRule').onclick=()=>modify('add',{from:minutesOf('from'),to:minutesOf('to'),days});
 $('start').onsubmit=e=>{
  e.preventDefault();
  if(!state.ready&&$('pass').value!==$('again').value){$('error').textContent='두 암호가 서로 달라.';return}
@@ -300,7 +420,7 @@ async function sync(){
  try{
  const s=await dispatch({type:'read'});
  if(busy)return;
- if(!state || state.end!==s.end || state.left!==s.left || state.ready!==s.ready)await request('read');
+ if(!state || state.end!==s.end || state.left!==s.left || state.ready!==s.ready || JSON.stringify(state.rules)!==JSON.stringify(s.rules) || state.next!==s.next)await request('read');
  }catch{$('open').textContent='쉼표 · 저장 오류'}
 }
 document.addEventListener('visibilitychange',sync);
