@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.4.0
+// @version      1.4.1
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -118,7 +118,7 @@ article{background:#2f2654;color:white;text-align:center;border-radius:16px;padd
 #reset{border:none;background:none;color:#625b79;font-size:12px}
 footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:center}
 #error{color:#b12c50;font-weight:600}#error:empty{display:none}
-[hidden]{display:none!important}#panel{border-radius:20px;width:min(350px,94vw);max-height:85vh;max-height:85dvh;overflow:auto;box-shadow:0 10px 50px #0004;overscroll-behavior:contain}input{font-size:16px}#veil{position:fixed;inset:0;background:#16112e66;display:grid;place-items:center}#open{width:auto;background:#5141c2;color:white;padding:10px 14px;border:none;border-radius:24px;box-shadow:0 3px 10px #17133b33;font:600 14px system-ui}#close{width:38px;padding:6px} [hidden]{display:none!important}
+[hidden]{display:none!important}#panel{border-radius:20px;width:min(350px,94vw);max-height:85vh;max-height:85dvh;overflow:auto;box-shadow:0 10px 50px #0004;overscroll-behavior:contain}input{font-size:16px}#veil{position:fixed;inset:0;background:#16112e66;display:grid;place-items:center}#open{display:grid;place-items:center;width:36px;height:36px;background:#5141c2;color:white;padding:0;border:none;border-radius:50%;box-shadow:0 3px 10px #17133b33;font:600 14px system-ui}#open::before{content:"";width:4px;height:14px;border-inline:4px solid currentColor;box-sizing:content-box}#close{width:38px;padding:6px} [hidden]{display:none!important}
 #mode{display:flex;gap:4px;background:#eae8f7;border-radius:12px;padding:4px;margin-bottom:16px}
 #mode button{background:transparent;border:0}
 #mode button[aria-pressed=true]{background:white;color:#513bc1;box-shadow:0 1px 4px #30265a22}
@@ -132,7 +132,7 @@ footer{border-top:1px solid #dedce9;margin-top:14px;padding-top:12px;text-align:
 .rule button{width:auto;padding:7px;font-size:12px}
 #upcoming{color:#5641ce;font-weight:650}
 #setup{margin:10px 0}
-</style><button id="open">Ⅱ 쉼표</button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
+</style><button id="open" type="button" aria-label="크랙 쉼표 설정"></button><div id="veil" hidden><div id="panel" role="dialog" aria-label="크랙 쉼표">
 <header>Ⅱ　크랙 쉼표<span id="count"></span><button id="close" aria-label="닫기">✕</button></header>
 <div id="setup"><b>처음 한 번만 해제 암호 설정</b>
 <input type="password" id="pass" placeholder="전용 암호 4자 이상" autocomplete="new-password" maxlength="128" aria-label="새 암호">
@@ -225,6 +225,7 @@ document.documentElement.append(host);
    if(!banner)return;
    watch.disconnect();
    banner.remove();style.remove();banner=null;
+   document.querySelectorAll('[data-crack-timer]').forEach(e=>e.removeAttribute('data-crack-timer'));
    document.querySelectorAll('[data-crack-pause]').forEach(e=>e.removeAttribute('data-crack-pause'));
    return;
   }
@@ -232,13 +233,13 @@ document.documentElement.append(host);
    banner=document.createElement('div');
    banner.setAttribute('role','timer');
    banner.setAttribute('aria-label','입력 잠금 남은 시간');
-   banner.style.cssText='all:initial;position:fixed;display:none;box-sizing:border-box;align-items:center;justify-content:center;overflow:hidden;background:#eeeaff;color:#40308b;box-shadow:inset 0 0 0 1px #c8bff6;font:650 14px/1 system-ui;font-variant-numeric:tabular-nums;z-index:2147483645;pointer-events:none;white-space:nowrap;user-select:none';
+   banner.style.cssText='all:initial;position:fixed;display:none;box-sizing:border-box;align-items:center;justify-content:center;overflow:hidden;background:transparent;font:650 14px/1 system-ui;font-variant-numeric:tabular-nums;z-index:2147483645;pointer-events:none;white-space:nowrap;user-select:none';
    style=document.createElement('style');
-   style.textContent='[data-crack-pause]{cursor:not-allowed!important;caret-color:transparent!important}';
+   style.textContent='[data-crack-pause]{cursor:not-allowed!important;caret-color:transparent!important}[data-crack-timer]{opacity:.5!important}[data-crack-timer],[data-crack-timer] *{-webkit-text-fill-color:transparent!important;text-shadow:none!important}[data-crack-timer]::placeholder,[data-crack-timer]::before{opacity:0!important}';
    watch.observe(document.documentElement,{childList:true,subtree:true});
   }
   if(!banner.isConnected)document.documentElement.append(style,banner);
-  let box=null,best=-Infinity;
+  let box=null,target=null,best=-Infinity;
   for(const e of document.querySelectorAll(fields+', [data-crack-pause]')){
    const lock=visible(e)&&composer(e);
    e.toggleAttribute('data-crack-pause',lock);
@@ -250,9 +251,12 @@ document.documentElement.append(host);
    if(!hit||!e.contains(hit))continue;
    const label=['placeholder','aria-label','data-placeholder'].map(k=>e.getAttribute(k)||'').join(' ');
    const score=r.bottom+(/메시지|메세지|채팅|message|보내기/i.test(label)?innerHeight:0);
-   if(score>best){box=r;best=score}
+   if(score>best){box=r;target=e;best=score}
   }
+  document.querySelectorAll('[data-crack-timer]').forEach(e=>{if(e!==target)e.removeAttribute('data-crack-timer')});
   if(!box){banner.style.display='none';return}
+  target.toggleAttribute('data-crack-timer',true);
+  banner.style.color=getComputedStyle(target).color;
   const time=[Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
   const text=(box.width>=182?'Ⅱ　입력 잠금　':'')+time;
   if(banner.textContent!==text)banner.textContent=text;
@@ -421,7 +425,7 @@ async function sync(){
  const s=await dispatch({type:'read'});
  if(busy)return;
  if(!state || state.end!==s.end || state.left!==s.left || state.ready!==s.ready || JSON.stringify(state.rules)!==JSON.stringify(s.rules) || state.next!==s.next)await request('read');
- }catch{$('open').textContent='쉼표 · 저장 오류'}
+ }catch{$('open').title='쉼표 · 저장 오류'}
 }
 document.addEventListener('visibilitychange',sync);
 window.addEventListener('pageshow',sync);
