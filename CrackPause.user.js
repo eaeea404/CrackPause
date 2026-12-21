@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 쉼표
 // @namespace    crackpause.personal
-// @version      1.5.0
+// @version      1.5.1
 // @description  시간제 채팅 입력 잠금 · 매월 세 번 암호 해제
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-end
@@ -73,7 +73,7 @@ async function run(m,sender){
  const view=()=>({...timing(s),...report(s,Date.now()),rules:s.rules,ready:!!s.hash,left:3-(s.used[monthKey()]||0)});
  if(m.type==='read')return view();
  if(m.type==='claim'){
-  if(!s.prefs.grace||!m.end||timing(s).end!==m.end||s.claimed===m.end)return {ok:false};
+  if(!s.prefs.grace||!m.end||timing(s).end!==m.end||s.claimed>Date.now())return {ok:false};
   s.claimed=m.end;
   await db.set({state:s});
   return {ok:true};
@@ -149,10 +149,12 @@ async function run(m,sender){
  }else if(m.type==='stop'){
   if(!active()||timing(s).end!==m.end)return view();
   if(!view().left)return {error:'이번 달 해제 기회를 모두 썼어.'};
+  const chargedMonth=monthKey();
   const check=await derive(m.pass,s.salt);
   if(timing(s).end!==m.end)return view();
   if(check.some((x,i)=>x!==s.hash[i]))return {error:'암호가 맞지 않아. 횟수는 그대로야.'};
   const k=monthKey();
+  if(k!==chargedMonth)return {...view(),error:'달이 바뀌었어. 횟수는 차감되지 않았어. 다시 시도해 줘.'};
   if(!view().left)return view();
   s.used[k]=(s.used[k]||0)+1;
   for(const r of s.rules)if(r.on)r.skip=m.end;
@@ -165,8 +167,12 @@ async function run(m,sender){
  await db.set({state:s});
  return view();
 }
+let fallbackQueue=Promise.resolve();
 function dispatch(m){
- return navigator.locks ? navigator.locks.request('crackpause.timer',()=>run(m)) : run(m);
+ if(navigator.locks)return navigator.locks.request('crackpause.timer',()=>run(m));
+ const op=fallbackQueue.then(()=>run(m));
+ fallbackQueue=op.catch(()=>{});
+ return op;
 }
 const host=document.createElement('crack-pause-control');
 host.style.cssText='all:initial;position:fixed;right:10px;top:calc(72px + env(safe-area-inset-top,0px));z-index:2147483647';
@@ -340,7 +346,7 @@ document.documentElement.append(host);
  function update(s){
   if(!Number.isFinite(s?.end))return;
   prefs=s.prefs||prefs;end=s.end;next=s.next;nextEnd=s.nextEnd;
-  if(!ready&&prefs.track&&foreground())lastBeat=Date.now();
+  if(prefs.track&&!lastBeat&&usable())lastBeat=Date.now();
   checkGrace();ready=true;warning(s);paint();
  }
  const activity=()=>{lastActive=Date.now()};
@@ -356,13 +362,15 @@ document.documentElement.append(host);
  function watchSend(el){
   if(sending||!ink(el))return;
   sending=1;
+  const reserved=ticket;
   let attempts=0;
   function inspect(){
    if(!el.isConnected||!ink(el)){
     sending=false;dirty=null;
-    if(ticket){ticket=null;notify('마지막 한 턴 종료 · 입력이 잠겼어.',3000);paint()}
+    if(ticket&&ticket===reserved){ticket=null;notify('마지막 한 턴 종료 · 입력이 잠겼어.',3000);paint()}
     if(prefs.track)sendRequest({type:'beat',sent:true}).catch(()=>{});
    }else if(++attempts<40)setTimeout(inspect,50);
+   else if(reserved&&ticket===reserved&&allowed())setTimeout(inspect,150);
    else sending=false;
   }
   setTimeout(inspect,0);
@@ -371,15 +379,22 @@ document.documentElement.append(host);
   const t=ev.target;
   if(!(t instanceof Element))return;
   const enter=ev.type==='keydown'&&ev.key==='Enter'&&!ev.isComposing&&!ev.shiftKey&&ev.keyCode!==229;
-  const click=ev.type==='click'&&send(t.closest(buttons));
+  const btn=ev.type==='click'?t.closest(buttons):null;
+  const click=!!btn&&send(btn)&&!/추천|설정|첨부|옵션|모델|메뉴|^\s*[*+/]\s*$/i.test(btn.innerText||btn.ariaLabel||'');
   const submit=ev.type==='submit'&&[...t.querySelectorAll(fields)].some(composer);
   if(!enter&&!click&&!submit)return;
   const el=enter?t.closest(fields):(ticket?.el||dirty);
   if(!composer(el)||!ink(el))return;
   if(effectiveEnd()>Date.now()&&(!allowed()||ticket.el!==el))return;
-  if(ticket&&sending&&!submit&&!(click&&sending===1)){ev.preventDefault();ev.stopImmediatePropagation();return}
+  // An Enter handler can synthesize a click or a form submit in the same task.
+  // Reject subsequent independent attempts even before the site clears the field.
+  if(ticket&&sending){
+   const chained=sending===1&&click&&!ev.isTrusted||sending<3&&submit;
+   if(!chained){ev.preventDefault();ev.stopImmediatePropagation();return}
+  }
   watchSend(el);
-  if(sending&&(click||submit))sending=2;
+  if(sending&&(click||submit))sending=submit?3:2;
+  if(ticket&&sending)setTimeout(()=>{if(sending)sending=3},0);
  }
  let inFlight=false;
  async function pulse(){
@@ -387,7 +402,7 @@ document.documentElement.append(host);
   const now=Date.now(),active=usable();
   const ms=active&&lastBeat&&now-lastBeat<=8000?now-lastBeat:0;
   lastBeat=active?now:0;
-  if(!prefs.track&&!prefs.warn&&!true&&!(next&&next<=now)&&!(end&&end<=now))return;
+
   inFlight=true;
   try{
    const s=await sendRequest(prefs.track&&ms?{type:'beat',ms}:{type:'read'});
@@ -494,6 +509,7 @@ async function request(type,extra={}){
  try{
   const s=await dispatch({type,...extra});
   $('saved').textContent='';if(s.error){$('error').textContent=s.error;return}
+  const clearSecrets=type!=='read'||!state||state.end!==s.end||state.ready!==s.ready;
   state=s;set(s);month=current();
   const on=s.end>Date.now();
   $('count').textContent='이번 달 해제 '+s.left+'/3회 남음';
@@ -502,7 +518,7 @@ async function request(type,extra={}){
   $('setup').hidden=s.ready||on;$('reset').hidden=!s.ready;
   $('stop').hidden=!s.left;$('limit').hidden=!!s.left;
   $('until').textContent=new Date(s.end).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' 종료';
-  for(const id of ['key','pass','again'])$(id).value='';
+  if(clearSecrets)for(const id of ['key','pass','again'])$(id).value='';
  }catch{$('error').textContent='확장 프로그램을 다시 열어 줘.'}
  finally{busy=false;root.querySelectorAll('button').forEach(b=>b.disabled=false)}
  tick();
